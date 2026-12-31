@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Meter - inference cost audit</title>
+<style>
+  :root{--ink:#16181A;--paper:#F7F4EE;--accent:#A8402A;--muted:#6B6660;--rule:#DAD4C8;--ok:#3F6B4F}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);font-family:Calibri,Carlito,"Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:1140px;margin:0 auto;padding:34px 26px 70px}
+  header{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;flex-wrap:wrap}
+  .tag{font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:var(--muted)}
+  h1{font-family:Georgia,serif;font-weight:400;font-size:30px;margin:6px 0 0;letter-spacing:-.01em}
+  h2{font-family:Georgia,serif;font-weight:400;font-size:18px;margin:0 0 10px}
+  .sub{color:var(--muted);font-size:13px;margin:8px 0 0;max-width:660px;line-height:1.45}
+  hr{border:0;border-top:1px solid var(--rule);margin:20px 0}
+  .cols{display:grid;grid-template-columns:1fr 1fr;gap:34px;align-items:start}
+  @media (max-width:880px){.cols{grid-template-columns:1fr}}
+  textarea{width:100%;min-height:230px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;padding:10px;border:1px solid var(--rule);background:#fff;border-radius:2px;color:var(--ink)}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th{text-align:left;font-weight:600;font-size:10.5px;letter-spacing:.07em;text-transform:uppercase;color:var(--muted);border-bottom:1px solid var(--rule);padding:6px 4px}
+  td{padding:6px 4px;border-bottom:1px dotted var(--rule);font-variant-numeric:tabular-nums}
+  td.r,th.r{text-align:right}
+  .big{font-family:Georgia,serif;font-size:32px;line-height:1.05}
+  .big.bad{color:var(--accent)}
+  .big.ok{color:var(--ok)}
+  .verdict{border-left:2px solid var(--accent);padding-left:16px;margin:4px 0 22px}
+  .verdict .n{font-size:12.5px;color:var(--muted);margin-top:6px;line-height:1.4}
+  button{font:inherit;font-size:13.5px;padding:9px 16px;border:1px solid var(--ink);background:transparent;color:var(--ink);cursor:pointer;border-radius:2px}
+  button:hover{background:var(--ink);color:var(--paper)}
+  .btnrow{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+  .note{font-size:12px;color:var(--muted);line-height:1.5;margin-top:14px}
+  footer{margin-top:36px;font-size:11.5px;color:var(--muted);line-height:1.6;border-top:1px solid var(--rule);padding-top:16px}
+  a{color:var(--accent)}
+  input.price{width:78px;font:inherit;font-size:12.5px;padding:5px 6px;border:1px solid var(--rule);background:#fff;border-radius:2px;text-align:right}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <div class="tag">Meter &middot; open audit of inference cost</div>
+      <h1>What your API bill actually costs</h1>
+      <p class="sub">Paste a usage log. Meter computes the effective price you paid per million output tokens, against the price list you were quoted, and shows where the difference comes from: retries, failures and prompt overhead.</p>
+    </div>
+  </header>
+  <hr>
+  <div class="cols">
+    <section>
+      <h2>The log</h2>
+      <p class="note" style="margin:0 0 8px">CSV, one row per call: <code>time,provider,model,prompt_tokens,completion_tokens,latency_ms,status</code>. Status is <code>ok</code>, <code>retry</code> or <code>error</code>.</p>
+      <textarea id="log" spellcheck="false"></textarea>
+      <div class="btnrow">
+        <button id="sample">Load a sample log</button>
+        <button id="run">Audit</button>
+      </div>
+      <h2 style="margin-top:26px">The price list you were quoted</h2>
+      <p class="note" style="margin:0 0 8px">USD per million tokens. These are example numbers to edit, not current prices from any provider.</p>
+      <table id="prices">
+        <thead><tr><th>Provider</th><th class="r">$/1M in</th><th class="r">$/1M out</th></tr></thead>
+        <tbody>
+          <tr><td>alpha</td><td class="r"><input class="price" id="p-alpha-in" value="0.20"></td><td class="r"><input class="price" id="p-alpha-out" value="0.60"></td></tr>
+          <tr><td>beta</td><td class="r"><input class="price" id="p-beta-in" value="0.15"></td><td class="r"><input class="price" id="p-beta-out" value="0.45"></td></tr>
+          <tr><td>gamma</td><td class="r"><input class="price" id="p-gamma-in" value="0.30"></td><td class="r"><input class="price" id="p-gamma-out" value="0.90"></td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <aside>
+      <div class="verdict">
+        <div class="tag">Effective price per 1M output tokens</div>
+        <div class="big" id="eff">&mdash;</div>
+        <div class="n" id="effnote">Run an audit to see the gap against the list price.</div>
+      </div>
+      <div id="results"></div>
+      <p class="note">Everything runs in the browser. The log never leaves this page.</p>
+    </aside>
+  </div>
+
+  <footer>
+    Method: cost per row = prompt tokens &times; the provider's input price + completion tokens &times; its output price, both from the list above.
+    Effective price = total cost divided by total completion tokens, in USD per million. Retry and error rows are billed as calls, so their
+    spend counts against output that was only produced once. Prompt overhead = input spend as a share of total spend.
+    Why this matters beyond arithmetic: providers may quantize, watermark or fine-tune the model behind an API without telling you, so the
+    thing you are paying for is not guaranteed to be the thing you benchmarked. Model Equality Testing (Gao, Liang, Guestrin, ICLR 2025,
+    arXiv:2410.20247) applied an MMD-based two-sample test to commercial Llama endpoints in summer 2024 and found 11 of 31 serving a
+    different output distribution than Meta's reference weights. Built for India AI Fest 2027 with AI assistance.
+  </footer>
+</div>
+
+<script>
+(function(){
+  "use strict";
+  var $ = function(id){ return document.getElementById(id); };
+
+  function parseLog(text){
+    var rows = [];
+    var lines = text.split(/\r?\n/);
+    for(var i=0;i<lines.length;i++){
+      var line = lines[i].trim();
+      if(!line) continue;
+      if(i===0 && /provider/i.test(line)) continue;          // header
+      var c = line.split(",");
+      if(c.length < 7) continue;
+      var prompt = Number(c[3]), completion = Number(c[4]), lat = Number(c[5]);
+      if(isNaN(prompt) || isNaN(completion)) continue;
+      rows.push({time:c[0], provider:c[1].trim(), model:c[2].trim(),
+                 prompt:prompt, completion:completion, latency:lat, status:c[6].trim()});
+    }
+    return rows;
+  }
+
+  function price(p, kind){
+    var el = $("p-"+p+"-"+kind);
+    var v = el ? Number(el.value) : NaN;
+    return isNaN(v) ? 0 : v;
+  }
+
+  function audit(){
+    var rows = parseLog($("log").value);
+    var box = $("results");
+    if(!rows.length){
+      $("eff").textContent = "\u2014";
+      $("eff").className = "big";
+      $("effnote").textContent = "No rows parsed. Check the column order.";
+      box.innerHTML = "";
+      return;
+    }
+
+    var by = {};
+    var totalCost = 0, totalOut = 0, totalIn = 0, wasteCost = 0, calls = 0, badCalls = 0, latSum = 0, latN = 0;
+    rows.forEach(function(r){
+      var cin = r.prompt/1e6*price(r.provider,"in");
+      var cout = r.completion/1e6*price(r.provider,"out");
+      var cost = cin + cout;
+      totalCost += cost; totalOut += r.completion; totalIn += r.prompt; calls++;
+      latSum += r.latency; latN++;
+      if(r.status !== "ok"){ wasteCost += cost; badCalls++; }
+      var k = r.provider + "/" + r.model;
+      if(!by[k]) by[k] = {provider:r.provider, model:r.model, calls:0, prompt:0, completion:0, cost:0, waste:0, bad:0};
+      var e = by[k];
+      e.calls++; e.prompt += r.prompt; e.completion += r.completion; e.cost += cost;
+      if(r.status !== "ok"){ e.waste += cost; e.bad++; }
+    });
+
+    var eff = totalOut > 0 ? totalCost/totalOut*1e6 : 0;
+    // the list price the same tokens would have cost with no retries: price every successful row only
+    var cleanCost = 0, cleanOut = 0;
+    rows.forEach(function(r){
+      if(r.status !== "ok") return;
+      cleanCost += r.prompt/1e6*price(r.provider,"in") + r.completion/1e6*price(r.provider,"out");
+      cleanOut += r.completion;
+    });
+    var cleanEff = cleanOut > 0 ? cleanCost/cleanOut*1e6 : 0;
+    var mult = cleanEff > 0 ? eff/cleanEff : 1;
+
+    $("eff").textContent = "$" + eff.toFixed(2);
+    $("eff").className = "big " + (mult > 1.05 ? "bad" : "ok");
+    $("effnote").textContent = "Against $" + cleanEff.toFixed(2) + " if every call had succeeded first time \u2014 " +
+      (mult>1 ? (mult).toFixed(2) + "\u00d7" : "no") + " uplift from " + badCalls + " retried or failed calls in " + calls + ".";
+
+    var keys = Object.keys(by).sort(function(a,b){ return by[b].cost - by[a].cost; });
+    var html = "<h2 style=\"margin-top:22px\">By endpoint</h2><table><thead><tr>" +
+      "<th>Endpoint</th><th class=\"r\">Calls</th><th class=\"r\">Out tok</th><th class=\"r\">Spend</th>" +
+      "<th class=\"r\">Eff $/1M</th><th class=\"r\">Wasted</th></tr></thead><tbody>";
+    keys.forEach(function(k){
+      var e = by[k];
+      var eEff = e.completion > 0 ? e.cost/e.completion*1e6 : 0;
+      html += "<tr><td>" + e.provider + " / " + e.model + "</td><td class=\"r\">" + e.calls +
+        "</td><td class=\"r\">" + e.completion.toLocaleString("en-US") +
+        "</td><td class=\"r\">$" + e.cost.toFixed(3) +
+        "</td><td class=\"r\">$" + eEff.toFixed(2) +
+        "</td><td class=\"r\">" + (e.waste>0 ? "$"+e.waste.toFixed(3) : "\u2014") + "</td></tr>";
+    });
+    html += "</tbody></table>";
+
+    var promptShare = totalCost > 0 ? (rows.reduce(function(s,r){return s + r.prompt/1e6*price(r.provider,"in");},0)/totalCost*100) : 0;
+
+    // counterfactual: the same tokens sent to the cheapest endpoint in the log
+    var provs = Object.keys(by).map(function(k){ return by[k].provider; });
+    var cheapIn = Math.min.apply(null, provs.map(function(p){ return price(p,"in"); }));
+    var cheapOut = Math.min.apply(null, provs.map(function(p){ return price(p,"out"); }));
+    var cheapCost = totalIn/1e6*cheapIn + totalOut/1e6*cheapOut;
+    var saving = totalCost - cheapCost;
+    html += "<h2 style=\"margin-top:24px\">Where the money went</h2><table><tbody>" +
+      "<tr><td>Total spend</td><td class=\"r\">$" + totalCost.toFixed(3) + "</td></tr>" +
+      "<tr><td>Spend on retried or failed calls</td><td class=\"r\">" + (wasteCost>0 ? "$"+wasteCost.toFixed(3) : "\u2014") + "</td></tr>" +
+      "<tr><td>Input spend as a share of total</td><td class=\"r\">" + promptShare.toFixed(1) + "%</td></tr>" +
+      "<tr><td>Same tokens at the cheapest endpoint</td><td class=\"r\">$" + cheapCost.toFixed(3) + "</td></tr>" +
+      "<tr><td>Difference</td><td class=\"r\">" + (saving>0 ? "$"+saving.toFixed(3)+" ("+(saving/totalCost*100).toFixed(0)+"%)" : "\u2014") + "</td></tr>" +
+      "<tr><td>Median latency</td><td class=\"r\">" + median(rows.map(function(r){return r.latency;})).toFixed(0) + " ms</td></tr>" +
+      "<tr><td>Calls audited</td><td class=\"r\">" + calls + "</td></tr>" +
+      "</tbody></table>";
+
+    box.innerHTML = html;
+  }
+
+  function median(a){
+    a = a.slice().sort(function(x,y){return x-y;});
+    if(!a.length) return 0;
+    var m = Math.floor(a.length/2);
+    return a.length % 2 ? a[m] : (a[m-1]+a[m])/2;
+  }
+
+  // a synthetic log so the page has something to audit on first load.
+  // It is generated here, not collected from a provider, and the page says so.
+  function sampleLog(){
+    var rnd = (function(a){return function(){a|=0;a=a+0x6D2B79F5|0;var t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};})(20270110);
+    var out = ["time,provider,model,prompt_tokens,completion_tokens,latency_ms,status"];
+    var providers = [["alpha","model-a",1.0],["beta","model-b",1.0],["gamma","model-c",1.0]];
+    var t = new Date(2027,0,9,10,0,0);
+    for(var i=0;i<240;i++){
+      var p = providers[Math.floor(rnd()*providers.length)];
+      var prompt = 380 + Math.floor(rnd()*1600);
+      var completion = 120 + Math.floor(rnd()*520);
+      var status = "ok";
+      var r = rnd();
+      if(r < 0.07) status = "retry";           // provider 429/5xx, call billed again
+      else if(r < 0.10) status = "error";
+      if(status !== "ok") completion = Math.floor(completion*0.15);
+      var latency = 400 + Math.floor(rnd()*2600) + (status!=="ok" ? 1800 : 0);
+      t = new Date(t.getTime() + (8000 + Math.floor(rnd()*30000)));
+      out.push(t.toISOString().replace("T"," ").slice(0,19) + "," + p[0] + "," + p[1] + "," + prompt + "," + completion + "," + latency + "," + status);
+    }
+    return out.join("\n");
+  }
+
+  $("sample").addEventListener("click", function(){
+    $("log").value = sampleLog();
+    audit();
+  });
+  $("run").addEventListener("click", audit);
+
+  $("log").value = sampleLog();
+  audit();
+})();
+</script>
+</body>
+</html>
